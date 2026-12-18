@@ -464,6 +464,48 @@ def press_next_week(page):
     raise RuntimeError("Could not move the grid forward. Tried:\n  " + "\n  ".join(tried))
 
 
+def _wait_for_target_availability_cells(page, timeout=90000):
+    """Wait for the actual date-specific availability buttons to appear.
+
+    Do not wait for the text row heading: DOC renders responsive duplicate
+    headings, and the first one can be hidden. Each data button has a stable,
+    date-specific aria-label such as "Number of sites available 01/18/2027 - X".
+    """
+    target = target_date().strftime("%m/%d/%Y")
+    checks = (
+        (
+            "people availability",
+            f'button[aria-label^="Available # of People {target} -"]:visible',
+        ),
+        (
+            "site availability",
+            f'button[aria-label^="Number of sites available {target} -"]:visible',
+        ),
+    )
+
+    for description, selector in checks:
+        locator = page.locator(selector)
+        try:
+            locator.wait_for(state="visible", timeout=timeout)
+        except Exception as error:
+            raise RuntimeError(
+                f"DOC did not render the target-date {description} button for "
+                f"{target}. Selector: {selector!r}. This means the availability "
+                f"grid is not ready or DOC changed its markup. Original error: {error}"
+            ) from error
+
+        count = locator.count()
+        if count != 1:
+            raise RuntimeError(
+                f"Expected exactly one visible target-date {description} button "
+                f"for {target}, found {count}. Selector: {selector!r}"
+            )
+        print(
+            f"Confirmed target-date {description}: "
+            f"{locator.get_attribute('aria-label')}"
+        )
+
+
 def read_target_cell():
     """Open the page, select the target night, and return its availability cell."""
     from playwright.sync_api import sync_playwright
@@ -485,16 +527,11 @@ def read_target_cell():
             )
             select_booking_dates(page)
 
-            # The DOC Site List grid is only populated after an arrival and
-            # departure date have been selected.
-            # DOC renders this row label twice in its responsive layout:
-            # one desktop cell and one mobile cell. Playwright strict mode
-            # rejects a locator matching both, so explicitly wait on the
-            # first (desktop-visible at our 1600px viewport) occurrence.
-            page.get_by_text("Number of sites available", exact=True).first.wait_for(
-                state="visible", timeout=90000
-            )
-            page.wait_for_timeout(1500)
+            # The Site List contains duplicate responsive row headings, and
+            # the first heading is hidden in DOC's current markup. Wait for the
+            # actual target-date data buttons instead of either heading.
+            _wait_for_target_availability_cells(page, timeout=90000)
+            page.wait_for_timeout(500)
 
             # Verify that the selected date range has refreshed the Site List.
             # Do not silently parse the default (today's) date range.
