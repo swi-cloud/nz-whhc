@@ -6,6 +6,7 @@ Settings come from environment variables (set in check.yml):
   NTFY_TOPIC    required  your private ntfy topic name
   TARGET_DAY    optional  default 18
   TARGET_MONTH  optional  default January
+  TARGET_YEAR   optional  default 2027
   HEARTBEAT     optional  "true" sends a quiet "still watching" message
   TEST_ALERT    optional  "true" sends a test message whatever the result
 """
@@ -13,6 +14,7 @@ Settings come from environment variables (set in check.yml):
 import os
 import re
 import urllib.request
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 URL = os.environ.get(
@@ -21,6 +23,8 @@ URL = os.environ.get(
 SITE_NAME = "White Horse Hill Campsite"
 TARGET_DAY = os.environ.get("TARGET_DAY", "18").strip().zfill(2)
 TARGET_MONTH = os.environ.get("TARGET_MONTH", "January").strip()
+TARGET_YEAR = int(os.environ.get("TARGET_YEAR", "2027"))
+TARGET_NIGHTS = int(os.environ.get("TARGET_NIGHTS", "1"))
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 HEARTBEAT = os.environ.get("HEARTBEAT", "").strip().lower() == "true"
 TEST_ALERT = os.environ.get("TEST_ALERT", "").strip().lower() == "true"
@@ -88,6 +92,116 @@ def find_target(grid):
 
 def is_open(value):
     return value.isdigit() and int(value) > 0
+
+
+def target_date():
+    """Return the requested arrival date, validating the configured date."""
+    try:
+        return datetime.strptime(
+            f"{TARGET_DAY} {TARGET_MONTH} {TARGET_YEAR}", "%d %B %Y"
+        ).date()
+    except (ValueError, TypeError):
+        raise ValueError(
+            f"Invalid target date: {TARGET_DAY} {TARGET_MONTH} {TARGET_YEAR}. "
+            "Check TARGET_DAY, TARGET_MONTH and TARGET_YEAR."
+        )
+
+
+def _ordinal(day):
+    """Return the English ordinal suffix used in React DatePicker labels."""
+    if 10 <= day % 100 <= 13:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+    return f"{day}{suffix}"
+
+
+def _visible_month_headers(page):
+    headers = page.locator(".react-datepicker__current-month")
+    return [headers.nth(i).inner_text().strip() for i in range(headers.count())]
+
+
+def _ensure_picker_month_visible(page, wanted):
+    """Navigate the React date picker until the requested month is visible."""
+    expected = wanted.strftime("%B %Y")
+    for _ in range(24):
+        if any(expected.lower() in header.lower() for header in _visible_month_headers(page)):
+            return
+        next_buttons = page.locator(
+            ".react-datepicker__navigation--next:not(.react-datepicker__navigation--next--disabled)"
+        )
+        if not next_buttons.count():
+            raise RuntimeError(
+                f"Could not navigate the date picker to {expected}. "
+                f"Visible months: {_visible_month_headers(page)}"
+            )
+        next_buttons.last.click(timeout=10000)
+        page.wait_for_timeout(200)
+    raise RuntimeError(
+        f"Date picker did not show {expected} after 24 month-navigation clicks. "
+        f"Visible months: {_visible_month_headers(page)}"
+    )
+
+
+def _click_picker_day(page, wanted):
+    """Click one exact date in the open React DatePicker calendar."""
+    _ensure_picker_month_visible(page, wanted)
+    label = (
+        f"Choose {wanted.strftime('%A')}, {wanted.strftime('%B')} "
+        f"{_ordinal(wanted.day)}, {wanted.year}"
+    )
+    day = page.locator(f'.react-datepicker__day[aria-label="{label}"]')
+
+    # Fallback for a DOC/React-DatePicker update that changes aria-label wording.
+    if day.count() == 0:
+        expected_month = wanted.strftime("%B %Y")
+        containers = page.locator(".react-datepicker__month-container")
+        for index in range(containers.count()):
+            container = containers.nth(index)
+            heading = container.locator(".react-datepicker__current-month")
+            if heading.count() and expected_month.lower() in heading.inner_text().lower():
+                day = container.locator(
+                    f'.react-datepicker__day--{wanted.day:03d}:not(.react-datepicker__day--outside-month)'
+                )
+                break
+
+    if day.count() != 1:
+        raise RuntimeError(
+            f"Could not uniquely identify {wanted.isoformat()} in the date picker. "
+            f"Expected aria-label: {label!r}; matching elements: {day.count()}; "
+            f"visible months: {_visible_month_headers(page)}"
+        )
+    day.click(timeout=10000)
+    page.wait_for_timeout(350)
+
+
+def select_booking_dates(page):
+    """Select the target arrival date and the following departure date."""
+    arrival = target_date()
+    departure = arrival + timedelta(days=TARGET_NIGHTS)
+    calendar_button = page.locator("#custom-datepicker-calendar")
+    calendar_button.wait_for(state="visible", timeout=90000)
+
+    calendar = page.locator(".react-datepicker")
+    if not calendar.is_visible():
+        calendar_button.click(timeout=10000)
+        calendar.wait_for(state="visible", timeout=15000)
+
+    _click_picker_day(page, arrival)
+
+    # Some versions keep the range picker open after selecting arrival; others
+    # close it. Reopen when necessary before selecting the departure date.
+    if not calendar.is_visible():
+        calendar_button.click(timeout=10000)
+        calendar.wait_for(state="visible", timeout=15000)
+
+    _click_picker_day(page, departure)
+    page.wait_for_timeout(1200)
+
+    print(
+        f"Selected booking date range: {arrival.strftime('%d %B %Y')} "
+        f"to {departure.strftime('%d %B %Y')} ({TARGET_NIGHTS} night(s))."
+    )
 
 
 def notify(title, message, priority="default", tags=""):
@@ -222,8 +336,7 @@ def press_next_week(page):
 
 
 def read_target_cell():
-    """Open the page, press Next Week until the target date is on screen, and
-    return its grid cell."""
+    """Open the page, select the target night, and return its availability cell."""
     from playwright.sync_api import sync_playwright
 
     DEBUG_DIR.mkdir(exist_ok=True)
@@ -238,7 +351,16 @@ def read_target_cell():
         page = context.new_page()
         try:
             page.goto(URL, wait_until="domcontentloaded", timeout=60000)
-            page.get_by_text("Number of sites available").first.wait_for(timeout=90000)
+            page.locator("#custom-datepicker-calendar").wait_for(
+                state="visible", timeout=90000
+            )
+            select_booking_dates(page)
+
+            # The DOC Site List grid is only populated after an arrival and
+            # departure date have been selected.
+            page.get_by_text("Number of sites available", exact=True).wait_for(
+                state="visible", timeout=90000
+            )
             page.wait_for_timeout(1500)
 
             for press in range(MAX_WEEKS + 1):
@@ -254,7 +376,7 @@ def read_target_cell():
                 press_next_week(page)
 
             raise RuntimeError(
-                f"Never saw {TARGET_DAY} {TARGET_MONTH} in the grid after "
+                f"Never saw {TARGET_DAY} {TARGET_MONTH} {TARGET_YEAR} in the grid after "
                 f"{MAX_WEEKS} presses of Next Week."
             )
         except Exception:
@@ -268,29 +390,29 @@ def main():
     cell = read_target_cell()
     open_now = is_open(cell["sites"]) or is_open(cell["people"])
     summary = (
-        f"{TARGET_DAY} {TARGET_MONTH}: sites available = {cell['sites']}, "
+        f"{TARGET_DAY} {TARGET_MONTH} {TARGET_YEAR}: sites available = {cell['sites']}, "
         f"places available = {cell['people']}"
     )
     print(summary)
 
-    if open_now:
-        notify(
-            f"{SITE_NAME}: {TARGET_DAY} {TARGET_MONTH} is AVAILABLE",
-            f"{summary}. Open the booking page now.",
-            priority="urgent",
-            tags="tent,tada",
-        )
-    elif TEST_ALERT:
+    if TEST_ALERT:
         notify(
             "Test alert",
             f"Your White Horse Hill checker is working. Right now: {summary} (X means booked).",
             priority="default",
             tags="white_check_mark",
         )
+    elif open_now:
+        notify(
+            f"{SITE_NAME}: {TARGET_DAY} {TARGET_MONTH} {TARGET_YEAR} is AVAILABLE",
+            f"{summary}. Open the booking page now.",
+            priority="urgent",
+            tags="tent,tada",
+        )
     elif HEARTBEAT:
         notify(
             "Still watching",
-            f"{SITE_NAME}: {TARGET_DAY} {TARGET_MONTH} is still booked.",
+            f"{SITE_NAME}: {TARGET_DAY} {TARGET_MONTH} {TARGET_YEAR} is still booked.",
             priority="low",
             tags="eyes",
         )
