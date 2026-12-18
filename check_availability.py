@@ -487,7 +487,11 @@ def read_target_cell():
 
             # The DOC Site List grid is only populated after an arrival and
             # departure date have been selected.
-            page.get_by_text("Number of sites available", exact=True).wait_for(
+            # DOC renders this row label twice in its responsive layout:
+            # one desktop cell and one mobile cell. Playwright strict mode
+            # rejects a locator matching both, so explicitly wait on the
+            # first (desktop-visible at our 1600px viewport) occurrence.
+            page.get_by_text("Number of sites available", exact=True).first.wait_for(
                 state="visible", timeout=90000
             )
             page.wait_for_timeout(1500)
