@@ -200,39 +200,127 @@ def _click_picker_day(page, wanted):
     page.wait_for_timeout(400)
 
 
+def _picker_button_text(page):
+    """Return the user-visible text in DOC's date-range button."""
+    button = page.locator("#custom-datepicker-calendar")
+    return " ".join(button.inner_text().split())
+
+
+def _short_picker_date(value):
+    """DOC displays dates like 'Mon, Jan 18' (without the year)."""
+    return f"{value.strftime('%a, %b')} {value.day}"
+
+
+def _wait_for_start_date(page, arrival, timeout=12000):
+    """Wait until DOC shows the requested arrival and is asking for an end date."""
+    expected = _short_picker_date(arrival)
+    page.wait_for_function(
+        """(expected) => {
+            const button = document.querySelector('#custom-datepicker-calendar');
+            const text = (button?.innerText || '').replace(/\\s+/g, ' ').trim();
+            return text.startsWith(expected) && /end date/i.test(text);
+        }""",
+        arg=expected,
+        timeout=timeout,
+    )
+
+
+def _wait_for_complete_range(page, arrival, departure, timeout=20000):
+    """Wait for the actual visible button text to show both selected dates."""
+    expected_start = _short_picker_date(arrival)
+    expected_end = _short_picker_date(departure)
+    page.wait_for_function(
+        """(dates) => {
+            const [start, end] = dates;
+            const button = document.querySelector('#custom-datepicker-calendar');
+            const text = (button?.innerText || '')
+                .replace(/[–—]/g, '-')
+                .replace(/\\s+/g, ' ')
+                .trim();
+            return text.includes(start) && text.includes(end) && !/end date/i.test(text);
+        }""",
+        arg=[expected_start, expected_end],
+        timeout=timeout,
+    )
+
+
+def _select_range_attempt(page, arrival, departure):
+    """Make one fully verified attempt to select arrival and departure."""
+    _open_picker(page)
+    _click_picker_day(page, arrival)
+    print(f"After arrival click: {_picker_button_text(page)}")
+
+    # Verify the arrival before clicking the departure. This catches an
+    # off-by-one or a reset in the DOC date picker before it can go unnoticed.
+    try:
+        _wait_for_start_date(page, arrival)
+    except Exception as error:
+        current = _picker_button_text(page)
+        raise RuntimeError(
+            f"DOC did not retain the requested arrival date {arrival.isoformat()}. "
+            f"Expected the date button to show '{_short_picker_date(arrival)} - End Date'; "
+            f"it currently shows '{current}'. Original wait error: {error}"
+        ) from error
+
+    # The calendar may close after the first selection. Reopen it only when
+    # necessary, then verify that the arrival is still selected before choosing
+    # the departure date.
+    _open_picker(page)
+    current = _picker_button_text(page)
+    print(f"After ensuring calendar is open for departure: {current}")
+    if not current.startswith(_short_picker_date(arrival)) or "end date" not in current.lower():
+        raise RuntimeError(
+            "DOC changed the arrival selection when its calendar was reopened. "
+            f"Expected '{_short_picker_date(arrival)} - End Date'; got '{current}'."
+        )
+
+    _click_picker_day(page, departure)
+    print(f"After departure click: {_picker_button_text(page)}")
+    try:
+        _wait_for_complete_range(page, arrival, departure)
+    except Exception as error:
+        current = _picker_button_text(page)
+        raise RuntimeError(
+            f"DOC did not complete the requested date range "
+            f"{arrival.isoformat()} to {departure.isoformat()}. "
+            f"Expected both dates in the date button; it currently shows '{current}'. "
+            f"Original wait error: {error}"
+        ) from error
+
+
 def select_booking_dates(page):
-    """Select the target arrival/departure dates and verify DOC accepted them."""
+    """Select and verify the target arrival/departure dates in DOC's picker."""
     arrival = target_date()
     departure = arrival + timedelta(days=TARGET_NIGHTS)
     button = page.locator("#custom-datepicker-calendar")
     button.wait_for(state="visible", timeout=90000)
 
-    # The DOC page renders a multi-month picker. Its real visible popover class
-    # is .react-datepicker-popper; there is no .react-datepicker root element.
-    _open_picker(page)
-    _click_picker_day(page, arrival)
-
-    # A range picker may stay open after the arrival click or close it. Reopen
-    # only if it closed; clicking the button while already open would close it.
-    _open_picker(page)
-    _click_picker_day(page, departure)
-
-    expected_start = f"{arrival.strftime('%a, %b')} {arrival.day}"
-    expected_end = f"{departure.strftime('%a, %b')} {departure.day}"
-    page.wait_for_function(
-        """([startText, endText]) => {
-            const button = document.querySelector('#custom-datepicker-calendar');
-            const label = button?.getAttribute('aria-label') || '';
-            return label.includes(startText) && label.includes(endText);
-        }""",
-        arg=[expected_start, expected_end],
-        timeout=30000,
+    print(
+        f"Selecting DOC booking dates: arrival={arrival.isoformat()}, "
+        f"departure={departure.isoformat()}, nights={TARGET_NIGHTS}"
     )
 
-    selected_label = button.get_attribute("aria-label") or ""
-    print(
-        f"DOC accepted booking range: {arrival.strftime('%d %B %Y')} "
-        f"to {departure.strftime('%d %B %Y')}. Picker label: {selected_label}"
+    # The previous attempt exposed a picker state where the requested night
+    # was not retained as the start date. Retry the complete range once, but
+    # only proceed to availability parsing if the visible range is verified.
+    errors = []
+    for attempt in (1, 2):
+        try:
+            _select_range_attempt(page, arrival, departure)
+            selected_text = _picker_button_text(page)
+            print(
+                f"DOC accepted booking range on attempt {attempt}: "
+                f"{arrival.strftime('%d %B %Y')} to "
+                f"{departure.strftime('%d %B %Y')}. Button: {selected_text}"
+            )
+            return
+        except Exception as error:
+            errors.append(f"attempt {attempt}: {error}")
+            print(f"Date selection attempt {attempt} failed: {error}")
+
+    raise RuntimeError(
+        "Could not select and verify the DOC booking date range after two attempts. "
+        "No availability check or notification was made.\n  " + "\n  ".join(errors)
     )
 
 
@@ -293,6 +381,11 @@ def save_debug(page, error=None):
             lambda: (DEBUG_DIR / "next_week.json").write_text(page.evaluate(DESCRIBE_NEXT_WEEK_JS)),
         ),
     ]
+    steps.append(("run_context.txt", lambda: (DEBUG_DIR / "run_context.txt").write_text(
+        f"Target date: {TARGET_DAY} {TARGET_MONTH} {TARGET_YEAR}\n"
+        f"Target nights: {TARGET_NIGHTS}\n"
+        f"Visible date button: {_picker_button_text(page) if page.locator('#custom-datepicker-calendar').count() else '[not present]'}\n"
+    )))
     if error is not None:
         steps.append(("error.txt", lambda: (DEBUG_DIR / "error.txt").write_text(
             f"{type(error).__name__}: {error}\n"
