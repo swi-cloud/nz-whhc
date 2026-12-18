@@ -116,13 +116,29 @@ def _ordinal(day):
     return f"{day}{suffix}"
 
 
+def _picker_is_open(page):
+    """DOC's picker popover uses react-datepicker-popper (not .react-datepicker)."""
+    popper = page.locator(".react-datepicker-popper")
+    return popper.count() > 0 and popper.first.is_visible()
+
+
+def _open_picker(page):
+    """Open the DOC date picker only when it is not already open."""
+    if _picker_is_open(page):
+        return
+    page.locator("#custom-datepicker-calendar").click(timeout=10000)
+    page.locator(".react-datepicker-popper").wait_for(
+        state="visible", timeout=20000
+    )
+
+
 def _visible_month_headers(page):
     headers = page.locator(".react-datepicker__current-month")
     return [headers.nth(i).inner_text().strip() for i in range(headers.count())]
 
 
 def _ensure_picker_month_visible(page, wanted):
-    """Navigate the React date picker until the requested month is visible."""
+    """Navigate the DOC React date picker until the requested month is rendered."""
     expected = wanted.strftime("%B %Y")
     for _ in range(24):
         if any(expected.lower() in header.lower() for header in _visible_month_headers(page)):
@@ -144,15 +160,20 @@ def _ensure_picker_month_visible(page, wanted):
 
 
 def _click_picker_day(page, wanted):
-    """Click one exact date in the open React DatePicker calendar."""
+    """Click the exact enabled date using the aria-label found in DOC's live DOM."""
+    _open_picker(page)
     _ensure_picker_month_visible(page, wanted)
+
     label = (
         f"Choose {wanted.strftime('%A')}, {wanted.strftime('%B')} "
         f"{_ordinal(wanted.day)}, {wanted.year}"
     )
-    day = page.locator(f'.react-datepicker__day[aria-label="{label}"]')
+    day = page.locator(
+        f'.react-datepicker__day[aria-label="{label}"][aria-disabled="false"]'
+    )
 
-    # Fallback for a DOC/React-DatePicker update that changes aria-label wording.
+    # Fallback if DOC changes the aria-label, while still restricting the
+    # search to the correct month and excluding disabled/out-of-month days.
     if day.count() == 0:
         expected_month = wanted.strftime("%B %Y")
         containers = page.locator(".react-datepicker__month-container")
@@ -161,46 +182,57 @@ def _click_picker_day(page, wanted):
             heading = container.locator(".react-datepicker__current-month")
             if heading.count() and expected_month.lower() in heading.inner_text().lower():
                 day = container.locator(
-                    f'.react-datepicker__day--{wanted.day:03d}:not(.react-datepicker__day--outside-month)'
+                    f'.react-datepicker__day--{wanted.day:03d}'
+                    ':not(.react-datepicker__day--outside-month)'
+                    ':not(.react-datepicker__day--disabled)'
                 )
                 break
 
     if day.count() != 1:
         raise RuntimeError(
-            f"Could not uniquely identify {wanted.isoformat()} in the date picker. "
-            f"Expected aria-label: {label!r}; matching elements: {day.count()}; "
+            f"Could not uniquely identify enabled date {wanted.isoformat()} in DOC's calendar. "
+            f"Expected aria-label: {label!r}; matching enabled elements: {day.count()}; "
             f"visible months: {_visible_month_headers(page)}"
         )
-    day.click(timeout=10000)
-    page.wait_for_timeout(350)
+
+    day.scroll_into_view_if_needed(timeout=10000)
+    day.click(timeout=15000)
+    page.wait_for_timeout(400)
 
 
 def select_booking_dates(page):
-    """Select the target arrival date and the following departure date."""
+    """Select the target arrival/departure dates and verify DOC accepted them."""
     arrival = target_date()
     departure = arrival + timedelta(days=TARGET_NIGHTS)
-    calendar_button = page.locator("#custom-datepicker-calendar")
-    calendar_button.wait_for(state="visible", timeout=90000)
+    button = page.locator("#custom-datepicker-calendar")
+    button.wait_for(state="visible", timeout=90000)
 
-    calendar = page.locator(".react-datepicker")
-    if not calendar.is_visible():
-        calendar_button.click(timeout=10000)
-        calendar.wait_for(state="visible", timeout=15000)
-
+    # The DOC page renders a multi-month picker. Its real visible popover class
+    # is .react-datepicker-popper; there is no .react-datepicker root element.
+    _open_picker(page)
     _click_picker_day(page, arrival)
 
-    # Some versions keep the range picker open after selecting arrival; others
-    # close it. Reopen when necessary before selecting the departure date.
-    if not calendar.is_visible():
-        calendar_button.click(timeout=10000)
-        calendar.wait_for(state="visible", timeout=15000)
-
+    # A range picker may stay open after the arrival click or close it. Reopen
+    # only if it closed; clicking the button while already open would close it.
+    _open_picker(page)
     _click_picker_day(page, departure)
-    page.wait_for_timeout(1200)
 
+    expected_start = f"{arrival.strftime('%a, %b')} {arrival.day}"
+    expected_end = f"{departure.strftime('%a, %b')} {departure.day}"
+    page.wait_for_function(
+        """([startText, endText]) => {
+            const button = document.querySelector('#custom-datepicker-calendar');
+            const label = button?.getAttribute('aria-label') || '';
+            return label.includes(startText) && label.includes(endText);
+        }""",
+        arg=[expected_start, expected_end],
+        timeout=30000,
+    )
+
+    selected_label = button.get_attribute("aria-label") or ""
     print(
-        f"Selected booking date range: {arrival.strftime('%d %B %Y')} "
-        f"to {departure.strftime('%d %B %Y')} ({TARGET_NIGHTS} night(s))."
+        f"DOC accepted booking range: {arrival.strftime('%d %B %Y')} "
+        f"to {departure.strftime('%d %B %Y')}. Picker label: {selected_label}"
     )
 
 
@@ -249,8 +281,8 @@ DESCRIBE_NEXT_WEEK_JS = """
 """
 
 
-def save_debug(page):
-    """Keep evidence so a failed run can be diagnosed."""
+def save_debug(page, error=None):
+    """Keep evidence and the exception so a failed run can be diagnosed."""
     DEBUG_DIR.mkdir(exist_ok=True)
     steps = [
         ("page.png", lambda: page.screenshot(path=str(DEBUG_DIR / "page.png"), full_page=True)),
@@ -261,6 +293,10 @@ def save_debug(page):
             lambda: (DEBUG_DIR / "next_week.json").write_text(page.evaluate(DESCRIBE_NEXT_WEEK_JS)),
         ),
     ]
+    if error is not None:
+        steps.append(("error.txt", lambda: (DEBUG_DIR / "error.txt").write_text(
+            f"{type(error).__name__}: {error}\n"
+        )))
     for name, action in steps:
         try:
             action()
@@ -363,6 +399,24 @@ def read_target_cell():
             )
             page.wait_for_timeout(1500)
 
+            # Verify that the selected date range has refreshed the Site List.
+            # Do not silently parse the default (today's) date range.
+            first_grid = None
+            for _ in range(30):
+                try:
+                    first_grid = parse_grid(page.inner_text("body"))
+                    if find_target(first_grid):
+                        break
+                except RuntimeError:
+                    pass
+                page.wait_for_timeout(1000)
+            if not first_grid or not find_target(first_grid):
+                raise RuntimeError(
+                    f"DOC accepted the date range, but {TARGET_DAY} {TARGET_MONTH} "
+                    f"{TARGET_YEAR} did not appear in the Site List after 30 seconds. "
+                    f"The grid may not have refreshed for the selected dates."
+                )
+
             for press in range(MAX_WEEKS + 1):
                 grid = parse_grid(page.inner_text("body"))
                 first, last = grid[0], grid[-1]
@@ -379,8 +433,8 @@ def read_target_cell():
                 f"Never saw {TARGET_DAY} {TARGET_MONTH} {TARGET_YEAR} in the grid after "
                 f"{MAX_WEEKS} presses of Next Week."
             )
-        except Exception:
-            save_debug(page)
+        except Exception as error:
+            save_debug(page, error)
             raise
         finally:
             browser.close()
