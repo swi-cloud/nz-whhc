@@ -1,0 +1,48 @@
+name: Check White Horse Hill availability
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"   # every 15 minutes
+    - cron: "0 19 * * *"     # once a day, about 8am in New Zealand: quiet "still watching" message
+  workflow_dispatch:
+    inputs:
+      test_alert:
+        description: "Send a test alert to my phone"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the browser
+        run: |
+          pip install playwright
+          playwright install --with-deps chromium
+
+      - name: Check availability
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          HEARTBEAT: ${{ github.event.schedule == '0 19 * * *' }}
+          TEST_ALERT: ${{ github.event.inputs.test_alert }}
+          TARGET_DAY: "18"
+          TARGET_MONTH: "January"
+        run: python check_availability.py
+
+      - name: Keep debug files if something went wrong
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug
+          path: debug/
+          if-no-files-found: ignore
