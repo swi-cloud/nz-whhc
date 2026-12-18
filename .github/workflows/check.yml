@@ -37,6 +37,8 @@ jobs:
           TEST_ALERT: ${{ github.event.inputs.test_alert }}
           TARGET_DAY: "18"
           TARGET_MONTH: "January"
+          TARGET_YEAR: "2027"
+          TARGET_NIGHTS: "1"
         run: python check_availability.py
 
       - name: Keep debug files if something went wrong
