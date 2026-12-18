@@ -4,9 +4,10 @@ alert (via ntfy.sh) when a chosen night stops showing as booked.
 
 Settings come from environment variables (set in check.yml):
   NTFY_TOPIC    required  your private ntfy topic name
-  TARGET_DAY    optional  default 18
+  TARGET_DAY    optional  booking arrival day; default 18
   TARGET_MONTH  optional  default January
   TARGET_YEAR   optional  default 2027
+  CHECK_DAYS    optional  comma-separated availability days; default TARGET_DAY
   HEARTBEAT     optional  "true" sends a quiet "still watching" message
   TEST_ALERT    optional  "true" sends a test message whatever the result
 """
@@ -25,6 +26,7 @@ TARGET_DAY = os.environ.get("TARGET_DAY", "18").strip().zfill(2)
 TARGET_MONTH = os.environ.get("TARGET_MONTH", "January").strip()
 TARGET_YEAR = int(os.environ.get("TARGET_YEAR", "2027"))
 TARGET_NIGHTS = int(os.environ.get("TARGET_NIGHTS", "1"))
+CHECK_DAYS_RAW = os.environ.get("CHECK_DAYS", TARGET_DAY).strip()
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 HEARTBEAT = os.environ.get("HEARTBEAT", "").strip().lower() == "true"
 TEST_ALERT = os.environ.get("TEST_ALERT", "").strip().lower() == "true"
@@ -84,10 +86,65 @@ def parse_grid(text):
 
 
 def find_target(grid):
+    """Find the configured arrival-date cell (legacy single-date helper)."""
     for cell in grid:
         if cell["day"] == TARGET_DAY and cell["month"].lower() == TARGET_MONTH.lower():
             return cell
     return None
+
+
+def check_dates():
+    """Return all calendar dates whose nightly availability should be checked.
+
+    CHECK_DAYS is a comma-separated list such as "18,19". TARGET_DAY remains
+    the arrival date used by the DOC date picker; CHECK_DAYS controls which
+    daily columns in the availability grid are inspected.
+    """
+    try:
+        month_number = datetime.strptime(TARGET_MONTH, "%B").month
+        day_numbers = [int(part.strip()) for part in CHECK_DAYS_RAW.split(",") if part.strip()]
+        if not day_numbers:
+            raise ValueError("CHECK_DAYS is empty")
+        if len(day_numbers) != len(set(day_numbers)):
+            raise ValueError("CHECK_DAYS contains duplicate days")
+        return [date(TARGET_YEAR, month_number, day) for day in day_numbers]
+    except (ValueError, TypeError) as error:
+        raise ValueError(
+            f"Invalid CHECK_DAYS/TARGET_MONTH/TARGET_YEAR configuration: "
+            f"CHECK_DAYS={CHECK_DAYS_RAW!r}, TARGET_MONTH={TARGET_MONTH!r}, "
+            f"TARGET_YEAR={TARGET_YEAR}. Use comma-separated valid day numbers, "
+            "for example CHECK_DAYS=18,19."
+        ) from error
+
+
+def find_cell_for_date(grid, wanted):
+    """Find one parsed grid cell by its month/day."""
+    for cell in grid:
+        if (
+            cell["day"] == f"{wanted.day:02d}"
+            and cell["month"].lower() == wanted.strftime("%B").lower()
+        ):
+            return cell
+    return None
+
+
+def find_cells_for_dates(grid, wanted_dates):
+    """Return an ISO-date-keyed mapping for every requested date found."""
+    found = {}
+    for wanted in wanted_dates:
+        cell = find_cell_for_date(grid, wanted)
+        if cell is not None:
+            found[wanted.isoformat()] = cell
+    return found
+
+
+def format_cell_summary(wanted, cell):
+    """Format one date's availability in a concise, unambiguous way."""
+    status = "AVAILABLE" if (is_open(cell["sites"]) or is_open(cell["people"])) else "BOOKED"
+    return (
+        f"{wanted.strftime('%d %B %Y')}: sites available = {cell['sites']}, "
+        f"places available = {cell['people']} ({status})"
+    )
 
 
 def is_open(value):
@@ -382,8 +439,9 @@ def save_debug(page, error=None):
         ),
     ]
     steps.append(("run_context.txt", lambda: (DEBUG_DIR / "run_context.txt").write_text(
-        f"Target date: {TARGET_DAY} {TARGET_MONTH} {TARGET_YEAR}\n"
+        f"Booking arrival: {TARGET_DAY} {TARGET_MONTH} {TARGET_YEAR}\n"
         f"Target nights: {TARGET_NIGHTS}\n"
+        f"Availability dates checked: {', '.join(d.strftime('%d %B %Y') for d in check_dates())}\n"
         f"Visible date button: {_picker_button_text(page) if page.locator('#custom-datepicker-calendar').count() else '[not present]'}\n"
     )))
     if error is not None:
@@ -464,52 +522,54 @@ def press_next_week(page):
     raise RuntimeError("Could not move the grid forward. Tried:\n  " + "\n  ".join(tried))
 
 
-def _wait_for_target_availability_cells(page, timeout=90000):
-    """Wait for the actual date-specific availability buttons to appear.
+def _wait_for_target_availability_cells(page, wanted_dates=None, timeout=90000):
+    """Wait for the date-specific people and site buttons for every target day.
 
-    Do not wait for the text row heading: DOC renders responsive duplicate
-    headings, and the first one can be hidden. Each data button has a stable,
-    date-specific aria-label such as "Number of sites available 01/18/2027 - X".
+    DOC renders responsive duplicate row headings. Instead of waiting for those
+    headings, wait for each date-specific data button in the actual calendar.
     """
-    target = target_date().strftime("%m/%d/%Y")
-    checks = (
-        (
-            "people availability",
-            f'button[aria-label^="Available # of People {target} -"]:visible',
-        ),
-        (
-            "site availability",
-            f'button[aria-label^="Number of sites available {target} -"]:visible',
-        ),
-    )
-
-    for description, selector in checks:
-        locator = page.locator(selector)
-        try:
-            locator.wait_for(state="visible", timeout=timeout)
-        except Exception as error:
-            raise RuntimeError(
-                f"DOC did not render the target-date {description} button for "
-                f"{target}. Selector: {selector!r}. This means the availability "
-                f"grid is not ready or DOC changed its markup. Original error: {error}"
-            ) from error
-
-        count = locator.count()
-        if count != 1:
-            raise RuntimeError(
-                f"Expected exactly one visible target-date {description} button "
-                f"for {target}, found {count}. Selector: {selector!r}"
-            )
-        print(
-            f"Confirmed target-date {description}: "
-            f"{locator.get_attribute('aria-label')}"
+    wanted_dates = wanted_dates or check_dates()
+    for wanted in wanted_dates:
+        target = wanted.strftime("%m/%d/%Y")
+        checks = (
+            (
+                "people availability",
+                f'button[aria-label^="Available # of People {target} -"]:visible',
+            ),
+            (
+                "site availability",
+                f'button[aria-label^="Number of sites available {target} -"]:visible',
+            ),
         )
 
+        for description, selector in checks:
+            locator = page.locator(selector)
+            try:
+                locator.wait_for(state="visible", timeout=timeout)
+            except Exception as error:
+                raise RuntimeError(
+                    f"DOC did not render the target-date {description} button for "
+                    f"{target}. Selector: {selector!r}. This means the availability "
+                    f"grid is not ready or DOC changed its markup. Original error: {error}"
+                ) from error
 
-def read_target_cell():
-    """Open the page, select the target night, and return its availability cell."""
+            count = locator.count()
+            if count != 1:
+                raise RuntimeError(
+                    f"Expected exactly one visible target-date {description} button "
+                    f"for {target}, found {count}. Selector: {selector!r}"
+                )
+            print(
+                f"Confirmed {wanted.strftime('%d %B %Y')} {description}: "
+                f"{locator.get_attribute('aria-label')}"
+            )
+
+
+def read_target_cells():
+    """Open DOC, select the booking range, and return every requested date cell."""
     from playwright.sync_api import sync_playwright
 
+    wanted_dates = check_dates()
     DEBUG_DIR.mkdir(exist_ok=True)
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -527,30 +587,15 @@ def read_target_cell():
             )
             select_booking_dates(page)
 
-            # The Site List contains duplicate responsive row headings, and
-            # the first heading is hidden in DOC's current markup. Wait for the
-            # actual target-date data buttons instead of either heading.
-            _wait_for_target_availability_cells(page, timeout=90000)
+            # Wait for the actual date-specific data buttons for every requested
+            # day. No assumptions about responsive row-heading visibility.
+            _wait_for_target_availability_cells(page, wanted_dates, timeout=90000)
             page.wait_for_timeout(500)
 
-            # Verify that the selected date range has refreshed the Site List.
-            # Do not silently parse the default (today's) date range.
-            first_grid = None
-            for _ in range(30):
-                try:
-                    first_grid = parse_grid(page.inner_text("body"))
-                    if find_target(first_grid):
-                        break
-                except RuntimeError:
-                    pass
-                page.wait_for_timeout(1000)
-            if not first_grid or not find_target(first_grid):
-                raise RuntimeError(
-                    f"DOC accepted the date range, but {TARGET_DAY} {TARGET_MONTH} "
-                    f"{TARGET_YEAR} did not appear in the Site List after 30 seconds. "
-                    f"The grid may not have refreshed for the selected dates."
-                )
-
+            # Verify the selected range refreshed the grid and that all requested
+            # dates are represented. Keep searching subsequent weekly windows if
+            # a requested date is not in the current 21-day view.
+            found = {}
             for press in range(MAX_WEEKS + 1):
                 grid = parse_grid(page.inner_text("body"))
                 first, last = grid[0], grid[-1]
@@ -558,14 +603,21 @@ def read_target_cell():
                     f"Window {press}: {first['day']} {first['month']} to "
                     f"{last['day']} {last['month']} ({len(grid)} days)."
                 )
-                cell = find_target(grid)
-                if cell:
-                    return cell
-                press_next_week(page)
+                found.update(find_cells_for_dates(grid, wanted_dates))
+                missing = [d for d in wanted_dates if d.isoformat() not in found]
+                if not missing:
+                    return {d.isoformat(): found[d.isoformat()] for d in wanted_dates}
+                if press < MAX_WEEKS:
+                    print(
+                        "Still looking for: "
+                        + ", ".join(d.strftime('%d %B %Y') for d in missing)
+                    )
+                    press_next_week(page)
 
+            missing = [d.strftime("%d %B %Y") for d in wanted_dates if d.isoformat() not in found]
             raise RuntimeError(
-                f"Never saw {TARGET_DAY} {TARGET_MONTH} {TARGET_YEAR} in the grid after "
-                f"{MAX_WEEKS} presses of Next Week."
+                "Could not find all requested dates in the DOC availability grid: "
+                + ", ".join(missing)
             )
         except Exception as error:
             save_debug(page, error)
@@ -575,32 +627,40 @@ def read_target_cell():
 
 
 def main():
-    cell = read_target_cell()
-    open_now = is_open(cell["sites"]) or is_open(cell["people"])
-    summary = (
-        f"{TARGET_DAY} {TARGET_MONTH} {TARGET_YEAR}: sites available = {cell['sites']}, "
-        f"places available = {cell['people']}"
-    )
-    print(summary)
+    cells = read_target_cells()
+    wanted_dates = check_dates()
+    summaries = [format_cell_summary(wanted, cells[wanted.isoformat()]) for wanted in wanted_dates]
+    open_dates = [
+        wanted for wanted in wanted_dates
+        if is_open(cells[wanted.isoformat()]["sites"])
+        or is_open(cells[wanted.isoformat()]["people"])
+    ]
+    summary = "\n".join(summaries)
 
+    print("Availability results:")
+    for line in summaries:
+        print(line)
+
+    checked_label = " and ".join(wanted.strftime("%-d %B") for wanted in wanted_dates)
     if TEST_ALERT:
         notify(
             "Test alert",
-            f"Your White Horse Hill checker is working. Right now: {summary} (X means booked).",
+            f"Your White Horse Hill checker is working. Dates checked: {checked_label}.\n{summary} (X means booked).",
             priority="default",
             tags="white_check_mark",
         )
-    elif open_now:
+    elif open_dates:
+        available_label = ", ".join(wanted.strftime("%-d %B") for wanted in open_dates)
         notify(
-            f"{SITE_NAME}: {TARGET_DAY} {TARGET_MONTH} {TARGET_YEAR} is AVAILABLE",
-            f"{summary}. Open the booking page now.",
+            f"{SITE_NAME}: availability found for {available_label}",
+            f"Availability detected for: {available_label}.\n{summary}\nOpen the booking page now.",
             priority="urgent",
             tags="tent,tada",
         )
     elif HEARTBEAT:
         notify(
             "Still watching",
-            f"{SITE_NAME}: {TARGET_DAY} {TARGET_MONTH} {TARGET_YEAR} is still booked.",
+            f"{SITE_NAME}: all checked dates are still booked.\n{summary}",
             priority="low",
             tags="eyes",
         )
