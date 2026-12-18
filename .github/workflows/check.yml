@@ -39,6 +39,7 @@ jobs:
           TARGET_MONTH: "January"
           TARGET_YEAR: "2027"
           TARGET_NIGHTS: "1"
+          CHECK_DAYS: "18,19"
         run: python check_availability.py
 
       - name: Keep debug files if something went wrong
