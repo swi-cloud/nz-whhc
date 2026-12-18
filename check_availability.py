@@ -107,6 +107,120 @@ def notify(title, message, priority="default", tags=""):
         print("ntfy responded with status", response.status)
 
 
+# --------------------------------------------------------------------------
+# Browser steps
+# --------------------------------------------------------------------------
+
+DESCRIBE_NEXT_WEEK_JS = """
+() => {
+  const out = [];
+  for (const el of document.querySelectorAll('body *')) {
+    const own = Array.from(el.childNodes)
+      .filter(n => n.nodeType === 3).map(n => n.textContent).join('');
+    if (/next\\s*week/i.test(own)) {
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      out.push({
+        outer: el.outerHTML.slice(0, 500),
+        parent: el.parentElement ? el.parentElement.outerHTML.slice(0, 800) : '',
+        rect: [r.x, r.y, r.width, r.height],
+        display: cs.display,
+        visibility: cs.visibility,
+        pointerEvents: cs.pointerEvents,
+      });
+    }
+  }
+  return JSON.stringify(out, null, 2);
+}
+"""
+
+
+def save_debug(page):
+    """Keep evidence so a failed run can be diagnosed."""
+    DEBUG_DIR.mkdir(exist_ok=True)
+    steps = [
+        ("page.png", lambda: page.screenshot(path=str(DEBUG_DIR / "page.png"), full_page=True)),
+        ("page.txt", lambda: (DEBUG_DIR / "page.txt").write_text(page.inner_text("body"))),
+        ("page.html", lambda: (DEBUG_DIR / "page.html").write_text(page.content())),
+        (
+            "next_week.json",
+            lambda: (DEBUG_DIR / "next_week.json").write_text(page.evaluate(DESCRIBE_NEXT_WEEK_JS)),
+        ),
+    ]
+    for name, action in steps:
+        try:
+            action()
+        except Exception as error:  # never let debugging hide the real error
+            print(f"Could not save {name}: {error}")
+
+
+def first_day_shown(page):
+    """The (month, day) of the first column, or None while the grid redraws."""
+    try:
+        grid = parse_grid(page.inner_text("body"))
+        return (grid[0]["month"], grid[0]["day"])
+    except Exception:
+        return None
+
+
+def next_week_candidates(page):
+    """Visible elements that look like the 'Next Week' control."""
+    pattern = re.compile(r"Next\s*Week", re.I)
+    found = []
+    for locator in (
+        page.get_by_role("button", name=pattern),
+        page.get_by_role("link", name=pattern),
+        page.get_by_text(pattern),
+    ):
+        for i in range(locator.count()):
+            element = locator.nth(i)
+            try:
+                if element.is_visible():
+                    found.append(element)
+            except Exception:
+                pass
+    return found
+
+
+def press_next_week(page):
+    """Move the grid forward one week and make sure it really moved.
+
+    Tries each visible 'Next Week' element with a normal click, then a forced
+    click, then a click sent straight to the element by script.
+    """
+    before = first_day_shown(page)
+    candidates = next_week_candidates(page)
+    if not candidates:
+        raise RuntimeError("No visible 'Next Week' control found on the page.")
+
+    methods = [
+        ("normal click", lambda el: el.click(timeout=5000)),
+        ("forced click", lambda el: el.click(force=True, timeout=5000)),
+        ("script click", lambda el: el.evaluate("node => node.click()")),
+    ]
+    tried = []
+    for index, element in enumerate(candidates):
+        try:
+            element.scroll_into_view_if_needed(timeout=3000)
+        except Exception:
+            pass
+        for method_name, method in methods:
+            try:
+                method(element)
+            except Exception as error:
+                tried.append(f"candidate {index} {method_name}: {str(error).splitlines()[0]}")
+                continue
+            # Wait for the grid to redraw with a different first day.
+            for _ in range(20):
+                page.wait_for_timeout(500)
+                now = first_day_shown(page)
+                if now is not None and now != before:
+                    print(f"Moved forward using candidate {index} ({method_name}).")
+                    return
+            tried.append(f"candidate {index} {method_name}: clicked but the grid did not change")
+    raise RuntimeError("Could not move the grid forward. Tried:\n  " + "\n  ".join(tried))
+
+
 def read_target_cell():
     """Open the page, press Next Week until the target date is on screen, and
     return its grid cell."""
@@ -127,34 +241,24 @@ def read_target_cell():
             page.get_by_text("Number of sites available").first.wait_for(timeout=90000)
             page.wait_for_timeout(1500)
 
-            for _ in range(MAX_WEEKS + 1):
+            for press in range(MAX_WEEKS + 1):
                 grid = parse_grid(page.inner_text("body"))
+                first, last = grid[0], grid[-1]
+                print(
+                    f"Window {press}: {first['day']} {first['month']} to "
+                    f"{last['day']} {last['month']} ({len(grid)} days)."
+                )
                 cell = find_target(grid)
                 if cell:
-                    first, last = grid[0], grid[-1]
-                    print(
-                        f"Grid shows {first['day']} {first['month']} to "
-                        f"{last['day']} {last['month']} ({len(grid)} days)."
-                    )
                     return cell
-                page.get_by_text("Next Week").first.click()
-                try:
-                    page.wait_for_load_state("networkidle", timeout=10000)
-                except Exception:
-                    pass
-                page.wait_for_timeout(2000)
+                press_next_week(page)
 
             raise RuntimeError(
                 f"Never saw {TARGET_DAY} {TARGET_MONTH} in the grid after "
                 f"{MAX_WEEKS} presses of Next Week."
             )
         except Exception:
-            # Keep evidence so a failed run can be diagnosed.
-            try:
-                page.screenshot(path=str(DEBUG_DIR / "page.png"), full_page=True)
-                (DEBUG_DIR / "page.txt").write_text(page.inner_text("body"))
-            except Exception:
-                pass
+            save_debug(page)
             raise
         finally:
             browser.close()
