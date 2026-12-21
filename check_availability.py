@@ -4,7 +4,7 @@ alert (via ntfy.sh) when a chosen night stops showing as booked.
 
 Settings come from environment variables (set in check.yml):
   NTFY_TOPIC    required  your private ntfy topic name
-  TARGET_DAY    optional  booking arrival day; default 18
+  TARGET_DAY    optional  booking arrival day; default 17
   TARGET_MONTH  optional  default January
   TARGET_YEAR   optional  default 2027
   CHECK_DAYS    optional  comma-separated availability days; default TARGET_DAY
@@ -22,7 +22,7 @@ URL = os.environ.get(
     "BOOKING_URL", "https://bookings.doc.govt.nz/Web/Default.aspx#!park/837/2758"
 )
 SITE_NAME = "White Horse Hill Campsite"
-TARGET_DAY = os.environ.get("TARGET_DAY", "18").strip().zfill(2)
+TARGET_DAY = os.environ.get("TARGET_DAY", "17").strip().zfill(2)
 TARGET_MONTH = os.environ.get("TARGET_MONTH", "January").strip()
 TARGET_YEAR = int(os.environ.get("TARGET_YEAR", "2027"))
 TARGET_NIGHTS = int(os.environ.get("TARGET_NIGHTS", "1"))
@@ -96,7 +96,7 @@ def find_target(grid):
 def check_dates():
     """Return all calendar dates whose nightly availability should be checked.
 
-    CHECK_DAYS is a comma-separated list such as "18,19". TARGET_DAY remains
+    CHECK_DAYS is a comma-separated list such as "17,18,19". TARGET_DAY remains
     the arrival date used by the DOC date picker; CHECK_DAYS controls which
     daily columns in the availability grid are inspected.
     """
@@ -113,7 +113,7 @@ def check_dates():
             f"Invalid CHECK_DAYS/TARGET_MONTH/TARGET_YEAR configuration: "
             f"CHECK_DAYS={CHECK_DAYS_RAW!r}, TARGET_MONTH={TARGET_MONTH!r}, "
             f"TARGET_YEAR={TARGET_YEAR}. Use comma-separated valid day numbers, "
-            "for example CHECK_DAYS=18,19."
+            "for example CHECK_DAYS=17,18,19."
         ) from error
 
 
