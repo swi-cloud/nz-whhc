@@ -2,7 +2,7 @@ name: Check White Horse Hill availability
 
 on:
   schedule:
-    - cron: "*/15 * * * *"   # every 15 minutes
+    - cron: "7,22,37,52 * * * *"   # every 15 minutes, offset from the hour
     - cron: "0 19 * * *"     # once a day, about 8am in New Zealand: quiet "still watching" message
   workflow_dispatch:
     inputs:
